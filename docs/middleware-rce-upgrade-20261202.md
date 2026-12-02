@@ -2,11 +2,11 @@
 
 | 项目 | 内容 |
 |---|---|
-| 执行日期 | 2026-12-02 09:25 – 09:31 CST |
+| 执行日期 | 2026-12-02 09:25 – 09:31 CST（主流程）；09:37 – 09:39 CST（用户确认后的后续动作，见 §9） |
 | 目标服务器 | 生产 ECS（`<ECS_IP>`），`Alibaba Cloud Linux 4.0.4`，用户 `ecs-user` |
 | 执行方式 | AI 辅助（opencode），按 `CLAUDE.md` 开发流程 1→5 推进，每步经用户确认 |
 | 约束 | **不修改原有配置**；如有 PHP+Nginx 环境，优先升级到主线最新安全版本 |
-| 结果 | PHP **不适用**；Nginx 容器 **1.31.5 → 1.31.10**，配置零修改，验证通过，未触发回滚 |
+| 结果 | PHP **不适用**；Nginx 容器 **1.31.5 → 1.31.10**，主流程配置零修改，验证通过，未触发回滚。后续：compose 镜像标签固定为 `nginx:1.31.10`（改 1 行）、内核重启生效、临时密钥已吊销 |
 
 > 标识符说明：服务器公网 IP 在本文中脱敏为 `<ECS_IP>`（仓库惯例不收录 IP）；完整原始输出留档在服务器 `~/nginx-upgrade-20261202/`。
 
@@ -18,6 +18,8 @@
 |---|---|---|
 | PHP php2shell（CVE-2026-109618 / 109619） | 服务器上**不存在 PHP**（无 RPM、无二进制、全盘无 `.php`、无 PHP 镜像） | 不适用，无需操作 |
 | Nginx NGINX2Root（CVE-2026-123007 / 123633 / 123634 / 121810 / 113425） | 承载 80/443 的 Docker 容器 `nginx:latest` 实际为 **1.31.5**，受影响；其中 **123007、123633 两个在本机暴露** | 升级到 **1.31.10**，已验证 |
+
+**后续动作（用户确认结果后执行，详见 §9）**：① compose 镜像标签固定为 `nginx:1.31.10`；② 重启服务器激活内核安全更新 `6.6.102-8.0.4`；③ 吊销临时 SSH 密钥。回滚镜像保留观察，暂不清理。
 
 ---
 
@@ -317,10 +319,13 @@ error.log: 仅 07:54–08:56 的历史 [warn] upstream buffered to temporary fil
 
 ### 7.2 回滚命令（预期 1 分钟内恢复）
 
+> 注意：§9.1 已把 compose 固定为 `nginx:1.31.10`，因此回滚到 1.31.5 需先恢复 compose 备份，再重建。
+
 ```bash
 cd /opt/nginx
-docker tag nginx:rollback-1.31.5-20261202 nginx:latest   # 把旧镜像重新标回 latest
-docker compose up -d --force-recreate nginx               # 不要先 pull，否则会覆盖标签
+cp docker-compose.yml.bak-20261202 docker-compose.yml      # 恢复 image: nginx:latest
+docker tag nginx:rollback-1.31.5-20261202 nginx:latest     # 把旧镜像重新标回 latest
+docker compose up -d --force-recreate nginx                # 不要先 pull，否则会覆盖标签
 docker exec nginx nginx -v                                # 应显示 1.31.5
 curl -sk -o /dev/null -w '%{http_code}\n' https://xusnet.cn/
 sha256sum nginx.conf conf.d/*.conf                        # 应仍与基线一致
@@ -341,12 +346,97 @@ docker rmi nginx:rollback-1.31.5-20261202
 
 | 事项 | 现状 | 建议 |
 |---|---|---|
-| **内核安全更新未生效** | `dnf check-update` 显示 `kernel-6.6.102-8.0.4` 已安装，但仍运行 8.0.1（uptime 4 周+）。NGINX2Root 利用链 = nginx RCE + 内核提权 | **尽快重启服务器**（用户已表示自行安排）。重启后 `uname -r` 应显示 `8.0.4` |
+| **内核安全更新** | 曾存在已安装但未生效的 `kernel-6.6.102-8.0.4`（运行 8.0.1）。NGINX2Root 利用链 = nginx RCE + 内核提权 | **已于 09:37 重启生效**，现运行 `8.0.4`，无待更新（§9.2） |
 | 宿主机 RPM nginx | 1.30.7 已是修复版，服务 inactive/disabled | 保持现状；若将来启用，关注 alinux4-updates 是否推送 1.30.8 |
-| 镜像标签未固定 | compose 使用 `nginx:latest`，本次升级依赖"重新拉取" | 本次按约束未改。建议后续另开需求改为固定版本标签（如 `nginx:1.31.10`），便于审计与复现 |
+| 镜像标签 | compose 原为 `nginx:latest`，主流程升级依赖"重新拉取" | **已固定为 `nginx:1.31.10`**（compose 改 1 行，备份 `docker-compose.yml.bak-20261202`，§9.1）。今后升级需显式改标签，便于审计与复现 |
 | compose `version` 字段 | `docker compose` 提示 `version` is obsolete | 低优先级，可随上一条一并清理 |
 | 历史日志警告 | `error.log` 有多条 `an upstream response is buffered to a temporary file`（JS 资源响应大于 `proxy_buffers`） | 与本次升级无关，非错误；如需优化可调整 `proxy_buffer_size`/`proxy_buffers`（属配置变更，另行评估） |
-| SSH 专用密钥 | 本次为 AI 辅助操作生成了 `~/.ssh/id_ed25519_ecs_8_140_245_214`（开发机）并授权到服务器 | 操作结束后从服务器 `~/.ssh/authorized_keys` 删除对应行即可吊销 |
+| 临时 SSH 密钥 | 本次为 AI 辅助操作生成并授权到服务器 | **已吊销**（服务器 `authorized_keys` 恢复为空，本机密钥文件已删除，§9.3） |
+
+---
+
+## 9. 后续执行记录（用户确认结果后，2026-12-02 09:37 – 09:39 CST）
+
+用户在第 5 步确认结果后决定：执行重启、吊销临时密钥、固定镜像标签、回滚镜像暂不清理。
+执行顺序为保证可验证性做了调整：**固定标签 → 重启 → 验证 → 吊销密钥**（密钥吊销必须放最后，否则重启后无法验证）。
+
+### 9.1 固定镜像标签（阶段 E，09:37:13）
+
+> 这是主流程约束"不修改原有配置"之外的变更，经用户单独确认后执行；只改 compose 一行，并先留基线快照。
+
+```bash
+cd /opt/nginx
+cp -p docker-compose.yml docker-compose.yml.bak-20261202                      # 基线快照
+sed -i 's|^\(\s*image:\s*\)nginx:latest\s*$|\1nginx:1.31.10|' docker-compose.yml
+diff docker-compose.yml.bak-20261202 docker-compose.yml
+docker compose config --quiet && echo "compose config OK"
+docker tag nginx:latest nginx:1.31.10                                          # 同一镜像 ID，不走网络
+docker compose up -d nginx
+```
+
+```
+5c5
+<     image: nginx:latest
+---
+>     image: nginx:1.31.10
+compose config OK
+nginx:1.31.10 id=sha256:f603a61590af41c726dca7900c169a4c4768f834e540170da73e295f6726ba9b   # 与 latest 相同
+ Container nginx  Recreated / Started
+image=nginx:1.31.10 id=sha256:f603a61590af... status=running   nginx/1.31.10
+https://xusnet.cn 200 (h2)   https://gitea.xusnet.cn 200 (h2)   /api/health 200
+nginx.conf / conf.d/*.conf sha256 不变
+```
+
+撤销此变更：`cp /opt/nginx/docker-compose.yml.bak-20261202 /opt/nginx/docker-compose.yml && cd /opt/nginx && docker compose up -d nginx`
+
+### 9.2 重启激活内核安全更新（阶段 R/F，09:37:26 发出，约 30 秒恢复）
+
+重启前检查（只读）：
+
+```
+nginx / gitea                       restart=always
+clarkgong-mariadb / clarkgong-redis restart=unless-stopped
+docker: enabled/active   clarkgong-web: enabled/active
+running: 6.6.102-8.0.1   installed: 8.0.1 / 8.0.2 / 8.0.4   default: /boot/vmlinuz-6.6.102-8.0.4
+```
+
+```bash
+sudo systemctl reboot     # 09:37:26 CST，SSH 被远端断开（预期）；本机每 10s 轮询，t+30s 恢复
+```
+
+重启后验证（09:38:39）：
+
+```
+kernel: 6.6.102-8.0.4.alnx4.x86_64 | up 0 minutes
+docker: active   clarkgong-web: active   NRestarts=0
+nginx (nginx:1.31.10) / gitea / clarkgong-redis / clarkgong-mariadb  全部 Up (healthy)
+nginx/1.31.10；nginx.conf / conf.d/*.conf sha256 不变
+https://xusnet.cn 200 (h2)   https://gitea.xusnet.cn 200 (h2)   /api/health 200 {"status":"ok"}
+P1 liveness OK / P2 ceiling OK（两站点）
+dnf check-update kernel: 无待更新   systemctl --failed: 无
+```
+
+### 9.3 吊销临时 SSH 密钥（阶段 K，09:39:00）
+
+```bash
+# 服务器（以 ecs-user）
+sed -i '/clark@ubuntu-gongdeyang-ecs-prod-20261201/d' ~/.ssh/authorized_keys
+wc -c ~/.ssh/authorized_keys                 # 0 —— 恢复到授权前的空文件状态
+# 本机
+ssh -i ~/.ssh/id_ed25519_ecs_8_140_245_214 ecs-user@<ECS_IP> true    # Permission denied —— 已生效
+rm -f ~/.ssh/id_ed25519_ecs_8_140_245_214 ~/.ssh/id_ed25519_ecs_8_140_245_214.pub
+```
+
+```
+removed: line with comment clark@ubuntu-gongdeyang-ecs-prod-20261201
+authorized_keys bytes now: 0
+ecs-user@<ECS_IP>: Permission denied (publickey,gssapi-keyex,gssapi-with-mic,password).
+本机 ~/.ssh 恢复为：authorized_keys config id_ed25519_github(.pub) known_hosts known_hosts.old
+```
+
+### 9.4 回滚镜像
+
+按用户决定**保留观察**，暂不清理：`nginx:rollback-1.31.5-20261202`（ID `sha256:5f52b9aca7a7…`）。观察期结束后按 §7.3 清理。
 
 ---
 
@@ -436,8 +526,9 @@ sys.exit(0 if p1 and p2 else 1)
 
 ## 附录 B：留档与参考
 
-- 服务器留档：`~/nginx-upgrade-20261202/{A-baseline.txt, B-pull-preflight.txt, C-D-recreate-verify.txt, h2probe.py}`
-- 回滚镜像：`nginx:rollback-1.31.5-20261202`（ID `sha256:5f52b9aca7a7…`）
+- 服务器留档：`~/nginx-upgrade-20261202/{A-baseline.txt, B-pull-preflight.txt, C-D-recreate-verify.txt, E-pin-tag.txt, F-post-reboot.txt, G-key-revoked.txt, h2probe.py}`
+- compose 备份：`/opt/nginx/docker-compose.yml.bak-20261202`（固定标签前的原始文件）
+- 回滚镜像：`nginx:rollback-1.31.5-20261202`（ID `sha256:5f52b9aca7a7…`，保留观察）
 - 参考：
   - CISA – Critical Vulnerabilities in PHP Require Immediate Patching：<https://www.cisa.gov/news-events/alerts/2026/10/21/critical-vulnerabilities-php-require-immediate-patching>
   - nginx security advisories：<https://nginx.org/en/security_advisories.html>
